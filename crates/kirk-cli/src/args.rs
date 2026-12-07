@@ -272,7 +272,7 @@ pub struct Args {
     #[arg(short = 'D', long = "dry-run", help_heading = "Execution options")]
     pub(crate) dry_run: bool,
 
-    /// Run only a subset of tests: <index>/<total> (e.g., 1/4).
+    /// Run only a subset of tests: INDEX/TOTAL (e.g., 1/4).
     #[arg(long, value_parser = parse_shard, help_heading = "Execution options")]
     pub(crate) shard: Option<(usize, usize)>,
 }
