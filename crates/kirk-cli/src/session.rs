@@ -535,6 +535,7 @@ pub async fn run_session(
         fault_prob: args.fault_injection,
         fault_interval: args.fault_interval,
         dry_run: args.dry_run,
+        shard: args.shard,
     };
 
     let events_bg = events.clone();
@@ -870,6 +871,7 @@ mod tests {
             fault_interval: 1,
             optimize_sut: false,
             dry_run: true,
+            shard: None,
         };
         assert!(crate::validate::validate(&args, &coms, &suts).is_ok());
         let printer = Arc::new(kirk_support::VecPrinter::new());

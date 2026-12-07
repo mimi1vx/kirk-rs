@@ -276,6 +276,12 @@ impl SessionFramework for FakeFramework {
                     .map(|i| Test::new(&format!("test{i:02}"), "sleep").unwrap())
                     .collect(),
             )),
+            "five" => Ok(Suite::new(
+                "five",
+                (0..5)
+                    .map(|i| Test::new(&format!("test{i}"), "echo").unwrap())
+                    .collect(),
+            )),
             "environ" => Ok(Suite::new(
                 "environ",
                 vec![Test::new("test01", "echo").unwrap()],
@@ -669,6 +675,174 @@ async fn restore_skips_executed_tests() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("no tests selected"));
+}
+
+/// Run `opts` on a never-tainted SUT, returning the run outcome, the tests
+/// that executed as `suite::test` lines, and the names of started suites.
+async fn run_selection(
+    name: &str,
+    opts: RunOptions,
+) -> (Result<(), KirkError>, Vec<String>, Vec<String>) {
+    let root = sandbox(name);
+    let events = EventRegistry::new();
+    let started: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let store = Arc::clone(&started);
+    events
+        .register(
+            "suite_started",
+            Arc::new(move |args: kirk_events::EventArgs| {
+                let store = Arc::clone(&store);
+                Box::pin(async move {
+                    if let kirk_events::EventPayload::Suite(suite) = args.payload {
+                        store
+                            .lock()
+                            .map_err(|_| String::from("poisoned"))?
+                            .push(suite.name().to_owned());
+                    }
+                    Ok(())
+                })
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    let pump = {
+        let events = events.clone();
+        tokio::spawn(async move { events.start().await })
+    };
+    let (sut, _) = FakeSut::concurrency_probe(true);
+    let session = Session::new(
+        TempDir::new(Some(&root), 5).unwrap(),
+        sut,
+        FakeFramework::new(),
+        events.clone(),
+        SessionConfig {
+            exec_timeout: 30.0,
+            suite_timeout: 30.0,
+            workers: 1,
+            force_parallel: false,
+        },
+    );
+    let outcome = session.run(&opts).await;
+    events.stop();
+    pump.await.unwrap();
+
+    let executed = tokio::fs::read_to_string(session.tmpdir().abspath().join("executed"))
+        .await
+        .unwrap_or_default();
+    let mut lines: Vec<String> = executed.lines().map(str::to_owned).collect();
+    lines.sort();
+    let started = started.lock().unwrap().clone();
+    (outcome, lines, started)
+}
+
+fn lines(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn shard_partitions_round_robin() {
+    let mut union = Vec::new();
+    for (index, expect) in [
+        (1, &["five::test0", "five::test2", "five::test4"][..]),
+        (2, &["five::test1", "five::test3"][..]),
+    ] {
+        let (outcome, executed, _) = run_selection(
+            &format!("shard-rr-{index}"),
+            RunOptions {
+                suites: vec![String::from("five")],
+                shard: Some((index, 2)),
+                ..Default::default()
+            },
+        )
+        .await;
+        outcome.unwrap();
+        assert_eq!(executed, lines(expect));
+        union.extend(executed);
+    }
+    union.sort();
+    assert_eq!(
+        union,
+        lines(&[
+            "five::test0",
+            "five::test1",
+            "five::test2",
+            "five::test3",
+            "five::test4"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn shard_prunes_emptied_suites() {
+    let (outcome, executed, started) = run_selection(
+        "shard-prune",
+        RunOptions {
+            suites: vec![String::from("environ"), String::from("five")],
+            shard: Some((2, 2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    outcome.unwrap();
+    assert_eq!(started, lines(&["five"]));
+    assert_eq!(executed, lines(&["five::test1", "five::test3"]));
+}
+
+#[tokio::test]
+async fn shard_is_computed_before_restore() {
+    let previous = sandbox("shard-restore-previous");
+    tokio::fs::write(format!("{previous}/executed"), "five::test0\n")
+        .await
+        .unwrap();
+    let (outcome, executed, _) = run_selection(
+        "shard-restore",
+        RunOptions {
+            suites: vec![String::from("five")],
+            restore_path: Some(previous),
+            shard: Some((1, 2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    outcome.unwrap();
+    assert_eq!(executed, lines(&["five::test2", "five::test4"]));
+}
+
+#[tokio::test]
+async fn pattern_emptied_suite_is_pruned() {
+    let (outcome, executed, started) = run_selection(
+        "pattern-prune",
+        RunOptions {
+            suites: vec![String::from("suite01"), String::from("environ")],
+            pattern: Some(String::from("test02")),
+            ..Default::default()
+        },
+    )
+    .await;
+    outcome.unwrap();
+    assert_eq!(started, lines(&["suite01"]));
+    assert_eq!(executed, lines(&["suite01::test02"]));
+}
+
+#[tokio::test]
+async fn shard_leaving_no_tests_errors() {
+    let (outcome, executed, started) = run_selection(
+        "shard-none",
+        RunOptions {
+            suites: vec![String::from("environ")],
+            shard: Some((2, 2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        outcome
+            .unwrap_err()
+            .to_string()
+            .contains("no tests selected")
+    );
+    assert!(executed.is_empty() && started.is_empty());
 }
 
 #[test]

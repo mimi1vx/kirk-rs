@@ -141,6 +141,9 @@ pub struct RunOptions {
     pub fault_interval: u32,
     /// List selected tests without executing them.
     pub dry_run: bool,
+    /// Run only tests whose position `i` in their suite satisfies
+    /// `i % total == index - 1`, for `(index, total)` with `1 <= index <= total`.
+    pub shard: Option<(usize, usize)>,
 }
 
 /// Construction parameters for [`Session`].
@@ -249,6 +252,37 @@ where
                 .iter()
                 .filter(|test| matcher.is_match(test.name()) != when_matching)
                 .cloned()
+                .collect();
+            let name = suite.name().to_owned();
+            *suite = Suite::new(&name, kept);
+        }
+        Ok(())
+    }
+
+    /// Keep the round-robin share of each suite's tests for `shard`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KirkError::Session`] unless `1 <= index <= total`.
+    pub(crate) fn apply_sharding(
+        suites: &mut [Suite],
+        shard: Option<(usize, usize)>,
+    ) -> Result<(), KirkError> {
+        let Some((index, total)) = shard else {
+            return Ok(());
+        };
+        if !(1..=total).contains(&index) {
+            return Err(KirkError::Session(format!(
+                "invalid shard {index}/{total}: expected 1 <= index <= total"
+            )));
+        }
+        for suite in &mut *suites {
+            let kept: Vec<Test> = suite
+                .tests()
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| position % total == index - 1)
+                .map(|(_, test)| test.clone())
                 .collect();
             let name = suite.name().to_owned();
             *suite = Suite::new(&name, kept);
@@ -394,10 +428,12 @@ where
 
     async fn read_suites(&self, opts: &RunOptions) -> Result<Vec<Suite>, KirkError> {
         let mut suites = self.get_suites_objects(&opts.suites).await?;
-        self.restore_tests(&mut suites, opts.restore_path.as_deref())
-            .await?;
         Self::filter_tests(&mut suites, opts.pattern.as_deref(), false)?;
         Self::filter_tests(&mut suites, opts.skip_tests.as_deref(), true)?;
+        Self::apply_sharding(&mut suites, opts.shard)?;
+        self.restore_tests(&mut suites, opts.restore_path.as_deref())
+            .await?;
+        suites.retain(|suite| !suite.tests().is_empty());
 
         if suites.iter().map(|s| s.tests().len()).sum::<usize>() == 0 {
             return Err(KirkError::Session(String::from("no tests selected")));

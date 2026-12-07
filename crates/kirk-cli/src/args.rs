@@ -86,6 +86,31 @@ fn parse_finterval(value: &str) -> Result<u32, String> {
     Ok(u32::try_from(ret.max(1)).unwrap_or(1))
 }
 
+/// Parse `<index>/<total>` (1-based), mirroring `_shard_config`.
+///
+/// # Errors
+///
+/// Returns a message when the format is not `<digits>/<digits>` (at most nine
+/// digits each) or when `index` is not within `1..=total`.
+fn parse_shard(value: &str) -> Result<(usize, usize), String> {
+    let invalid =
+        || format!("Invalid shard format '{value}'. Expected <index>/<total> (e.g., 1/4)");
+    let number = |part: &str| -> Option<usize> {
+        let digits = (1..=9).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| part.parse().ok()).flatten()
+    };
+    let (index, total) = value.trim().split_once('/').ok_or_else(invalid)?;
+    let (Some(index), Some(total)) = (number(index.trim_end()), number(total.trim_start())) else {
+        return Err(invalid());
+    };
+    if !(1..=total).contains(&index) {
+        return Err(format!(
+            "Incorrect shard '{value}', expected 1 <= index <= total"
+        ));
+    }
+    Ok((index, total))
+}
+
 /// Parse a `name:k=v:k=v` dict, mirroring `_dict_config`.
 ///
 /// # Errors
@@ -246,6 +271,10 @@ pub struct Args {
     /// Performs a dry run listing tests (no execution).
     #[arg(short = 'D', long = "dry-run", help_heading = "Execution options")]
     pub(crate) dry_run: bool,
+
+    /// Run only a subset of tests: <index>/<total> (e.g., 1/4).
+    #[arg(long, value_parser = parse_shard, help_heading = "Execution options")]
+    pub(crate) shard: Option<(usize, usize)>,
 }
 
 #[cfg(test)]
@@ -295,6 +324,48 @@ mod tests {
             assert_eq!(parse_finterval(val), Ok(val.parse().unwrap()));
         }
         assert!(parse_finterval("abc").is_err());
+    }
+
+    #[test]
+    fn shard_parser() {
+        for (input, expect) in [
+            ("1/4", (1, 4)),
+            ("3/3", (3, 3)),
+            (" 2 / 5 ", (2, 5)),
+            ("  1   /   10  ", (1, 10)),
+            ("\t4 / 8\n", (4, 8)),
+        ] {
+            assert_eq!(parse_shard(input), Ok(expect), "{input:?}");
+        }
+        for input in [
+            "",
+            "1",
+            "1-4",
+            "abc",
+            "1/2/3",
+            "1/",
+            " ",
+            "  \t  ",
+            "1/+2",
+            "1/1234567890",
+        ] {
+            assert_eq!(
+                parse_shard(input),
+                Err(format!(
+                    "Invalid shard format '{input}'. Expected <index>/<total> (e.g., 1/4)"
+                )),
+                "{input:?}"
+            );
+        }
+        for input in ["0/4", "5/4", "1/0", "0/0"] {
+            assert_eq!(
+                parse_shard(input),
+                Err(format!(
+                    "Incorrect shard '{input}', expected 1 <= index <= total"
+                )),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
@@ -385,6 +456,7 @@ mod tests {
             "-n",
             "--randomize",
             "-R",
+            "--shard",
         ] {
             assert!(help.contains(flag), "help must list {flag}");
         }

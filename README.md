@@ -80,6 +80,7 @@ Execution options:
 - `--fault-interval <FAULT_INTERVAL>`: fault-injection interval (default `1`).
 - `-O, --optimize-sut`: query SUT host info in parallel where the channel allows it.
 - `-D, --dry-run`: list selected tests without executing them.
+- `--shard <INDEX>/<TOTAL>`: run only a subset of tests (e.g. `1/4`); `1 <= INDEX <= TOTAL`.
 
 ## Channels and SUTs
 
@@ -107,7 +108,9 @@ Additional channels are attached with repeated `--com` flags and referenced by S
 
 At least one of `--run-suite` or `--run-command` is required. `--run-pattern` filters tests inside the given suites. Skip rules combine the `--skip-tests` regex with the `--skip-file` entries. A suite run requires the named runtest file under `<ltp-root>/runtest/<name>`; an optional `metadata/ltp.json` caps at 8 MiB.
 
-Non-parallelizable tests always run sequentially; parallelizable tests run on up to `--workers` concurrent slots. `--force-parallel` runs everything concurrently. `--workers 1` runs everything sequentially.
+`--shard <index>/<total>` partitions each suite round-robin: the test at position `i` runs when `i % total == index - 1`. Sharding applies after `--run-pattern` and the skip filters and before `--restore`. Suites left with no tests by filtering, sharding, or restore are not scheduled and do not appear in `results.json`.
+
+Non-parallelizable tests always run sequentially; parallelizable tests run in batches of up to `--workers` concurrent tests, with the kernel taint state checked after each batch and the rest of a batch cancelled on a kernel error. A channel that cannot run commands in parallel (such as `qemu`) always runs with one worker. `--force-parallel` runs everything concurrently. `--workers 1` runs everything sequentially.
 
 Timeouts: a per-test expiry records a timeout result; a kernel timeout also triggers SUT restart handling. A per-suite expiry marks leftover tests as `CONF` and emits a `suite_timeout` event.
 
