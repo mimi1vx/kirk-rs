@@ -195,6 +195,12 @@ where
         events: EventRegistry,
         config: SessionConfig,
     ) -> Self {
+        // Workers would otherwise queue on the SUT inside the test timeout.
+        let workers = if sut.session_parallel_execution() {
+            config.workers
+        } else {
+            1
+        };
         Self {
             scheduler: SuiteScheduler::new(
                 sut,
@@ -202,7 +208,7 @@ where
                 events.clone(),
                 config.suite_timeout,
                 config.exec_timeout,
-                config.workers,
+                workers,
             ),
             events,
             tmpdir,

@@ -17,12 +17,20 @@ use crate::session::{RunOptions, Session, SessionConfig, SessionFramework, Sessi
 use kirk_support::TempDir;
 
 /// Fake SUT: fast echo commands, slow `sleep` commands, controllable root.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent behavior switches of a test double"
+)]
 struct FakeSut {
     running: Mutex<bool>,
     root: bool,
     fault: Mutex<(u32, u32)>,
     taint_calls: AtomicUsize,
     restart_fails: bool,
+    parallel: bool,
+    stable_taint: bool,
+    in_flight: AtomicUsize,
+    peak: Arc<AtomicUsize>,
 }
 
 impl FakeSut {
@@ -33,7 +41,22 @@ impl FakeSut {
             fault: Mutex::new((0, 1)),
             taint_calls: AtomicUsize::new(usize::MAX),
             restart_fails: false,
+            parallel: true,
+            stable_taint: false,
+            in_flight: AtomicUsize::new(0),
+            peak: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Never-tainted SUT recording the peak number of concurrent commands.
+    fn concurrency_probe(parallel: bool) -> (Self, Arc<AtomicUsize>) {
+        let sut = Self {
+            parallel,
+            stable_taint: true,
+            ..Self::new()
+        };
+        let peak = Arc::clone(&sut.peak);
+        (sut, peak)
     }
 
     fn tainting_with_failed_restart() -> Self {
@@ -45,11 +68,14 @@ impl FakeSut {
     }
 
     async fn exec(&self, command: &str) -> Option<CmdResult> {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
         if command.contains("sleep") {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         Some(CmdResult {
             command: command.to_owned(),
             returncode: 0,
@@ -62,6 +88,9 @@ impl FakeSut {
 #[async_trait]
 impl kirk_scheduler::Sut for FakeSut {
     async fn get_tainted_info(&self) -> Result<(i64, Vec<String>), KirkError> {
+        if self.stable_taint {
+            return Ok((0, Vec::new()));
+        }
         let calls = self.taint_calls.fetch_add(1, Ordering::SeqCst);
         if calls == 0 {
             Ok((0, Vec::new()))
@@ -135,7 +164,7 @@ impl SessionSut for FakeSut {
     }
 
     fn session_parallel_execution(&self) -> bool {
-        true
+        self.parallel
     }
 
     async fn session_logged_as_root(&self) -> Result<bool, KirkError> {
@@ -241,6 +270,12 @@ impl SessionFramework for FakeFramework {
             "suite01" => Ok(suite01()),
             "suite02" => Ok(suite02()),
             "sleep" => Ok(sleep_suite()),
+            "wide" => Ok(Suite::new(
+                "wide",
+                (0..6)
+                    .map(|i| Test::new(&format!("test{i:02}"), "sleep").unwrap())
+                    .collect(),
+            )),
             "environ" => Ok(Suite::new(
                 "environ",
                 vec![Test::new("test01", "echo").unwrap()],
@@ -280,6 +315,41 @@ async fn report_len(path: &str) -> usize {
     let text = tokio::fs::read_to_string(path).await.unwrap();
     let data: serde_json::Value = serde_json::from_str(&text).unwrap();
     data["results"].as_array().unwrap().len()
+}
+
+async fn peak_concurrency(parallel: bool) -> usize {
+    let root = sandbox(&format!("peak-{parallel}"));
+    let (sut, peak) = FakeSut::concurrency_probe(parallel);
+    let session = Session::new(
+        TempDir::new(Some(&root), 5).unwrap(),
+        sut,
+        FakeFramework::new(),
+        EventRegistry::new(),
+        SessionConfig {
+            exec_timeout: 30.0,
+            suite_timeout: 30.0,
+            workers: 4,
+            force_parallel: true,
+        },
+    );
+    session
+        .run(&RunOptions {
+            suites: vec![String::from("wide")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    peak.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn non_parallel_sut_runs_one_test_at_a_time() {
+    assert_eq!(peak_concurrency(false).await, 1);
+}
+
+#[tokio::test]
+async fn parallel_sut_overlaps_tests() {
+    assert!(peak_concurrency(true).await > 1);
 }
 
 #[tokio::test]
