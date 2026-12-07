@@ -1,13 +1,15 @@
 //! Test scheduler ported from `TestScheduler` in `kirk/libkirk/scheduler.py`.
 //!
-//! Parallel tests run as owned [`JoinSet`] tasks gated
-//! by a per-schedule [`Semaphore`]; every task is
-//! joined before `schedule` returns, so no task outlives the call. The
-//! semaphore is recreated per phase (parallel vs sequential) like upstream.
-//! In the parallel phase it holds `max_workers` permits, so `stop`'s single
-//! `acquire_owned()` only proves a worker slot is free, not that every test
-//! has finished; the actual drain guarantee is the `schedule_lock` acquired
-//! right after, which `schedule` holds for its entire body.
+//! Parallel tests run in fixed batches of `max_workers` owned [`JoinSet`]
+//! tasks gated by a per-schedule [`Semaphore`]; every task is joined before
+//! `schedule` returns, so no task outlives the call. Taint is checked once
+//! per batch instead of per test, and a kernel error aborts the batch
+//! siblings and the remaining batches. The semaphore is recreated per phase
+//! (parallel vs sequential) like upstream. In the parallel phase it holds
+//! `max_workers` permits, so `stop`'s single `acquire_owned()` only proves a
+//! worker slot is free, not that every test has finished; the actual drain
+//! guarantee is the `schedule_lock` acquired right after, which `schedule`
+//! holds for its entire body.
 //!
 //! Deliberate differences from upstream:
 //!
@@ -22,8 +24,8 @@
 //!   the body (same role as upstream `_schedule_lock`); data mutexes are only
 //!   ever held for short synchronous sections.
 //! * The `asyncio.gather` first-exception race is replaced by a deterministic
-//!   drain: all tasks complete, results are all recorded, then the first
-//!   kernel error is raised.
+//!   join: the first kernel error aborts the batch, every task is joined,
+//!   then that error is raised.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -427,35 +429,60 @@ where
         let sem = Arc::new(Semaphore::new(self.max_workers));
         *self.shared.running_sem.lock().await = Arc::clone(&sem);
 
-        let mut set: JoinSet<Option<KirkError>> = JoinSet::new();
-        for test in tests {
-            let shared = Arc::clone(&self.shared);
-            let events = self.events.clone();
-            let sem = Arc::clone(&sem);
-            let owned = test.clone();
-            let test_timeout = self.test_timeout;
-            set.spawn(async move { run_one(&shared, &events, &sem, test_timeout, owned).await });
-        }
-        // Deterministic drain: join every task, then report the first error.
-        let mut first: Option<KirkError> = None;
-        while let Some(outcome) = set.join_next().await {
-            match outcome {
-                Ok(error) => {
-                    if first.is_none() {
-                        first = error;
-                    }
-                }
-                Err(join) => {
-                    if first.is_none() {
-                        first = Some(KirkError::Scheduler(format!("test task failed: {join}")));
-                    }
+        let (taint_before, _) = self.probe_taint().await?;
+        for batch in tests.chunks(self.max_workers) {
+            if self.shared.stop_cnt.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            let mut set: JoinSet<Option<KirkError>> = JoinSet::new();
+            for test in batch {
+                let shared = Arc::clone(&self.shared);
+                let events = self.events.clone();
+                let sem = Arc::clone(&sem);
+                let owned = test.clone();
+                let test_timeout = self.test_timeout;
+                set.spawn(async move {
+                    run_one(&shared, &events, &sem, test_timeout, owned, false).await
+                });
+            }
+            // A kernel error cancels the batch siblings: they would run on a
+            // dead or tainted kernel. Still join them all so none outlives
+            // the call, then report the first error.
+            let mut first: Option<KirkError> = None;
+            while let Some(outcome) = set.join_next().await {
+                let error = match outcome {
+                    Ok(error) => error,
+                    Err(join) => Some(KirkError::Scheduler(format!("test task failed: {join}"))),
+                };
+                if first.is_none() && error.is_some() {
+                    set.abort_all();
+                    first = error;
                 }
             }
-        }
-        if let Some(error) = first {
-            return Err(error);
+            if let Some(error) = first {
+                return Err(error);
+            }
+            if self.shared.stop_cnt.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            let (code, messages) = self.probe_taint().await?;
+            if code != taint_before {
+                fire_tainted(&self.events, &messages).await;
+                return Err(KirkError::KernelTainted(messages.join(", ")));
+            }
         }
         Ok(())
+    }
+
+    /// Read the taint state, announcing a kernel panic raised by the probe.
+    async fn probe_taint(&self) -> Result<(i64, Vec<String>), KirkError> {
+        match self.shared.sut.get_tainted_info().await {
+            Err(error @ KirkError::KernelPanic(_)) => {
+                fire(&self.events, "kernel_panic", EventPayload::None).await;
+                Err(error)
+            }
+            other => other,
+        }
     }
 
     async fn run_sequential(&self, tests: &[Test]) -> Result<(), KirkError> {
@@ -472,6 +499,7 @@ where
                 &sem,
                 self.test_timeout,
                 test.clone(),
+                true,
             )
             .await
             {
@@ -491,6 +519,7 @@ async fn run_one<S, F>(
     sem: &Arc<Semaphore>,
     test_timeout: f64,
     test: Test,
+    check_taint: bool,
 ) -> Option<KirkError>
 where
     S: Sut,
@@ -516,7 +545,7 @@ where
     write_kmsg(shared, &test, None).await;
 
     let capture = StdoutBuffer::streaming(test.clone(), events.clone());
-    let outcome = exec_test(shared, events, test_timeout, &test, &capture).await;
+    let outcome = exec_test(shared, events, test_timeout, &test, &capture, check_taint).await;
 
     let Some(row) = outcome.row else {
         drop(permit);
@@ -539,6 +568,7 @@ where
         }
     };
 
+    shared.results.lock().await.push(parsed.clone());
     fire(
         events,
         "test_completed",
@@ -546,7 +576,6 @@ where
     )
     .await;
     write_kmsg(shared, &test, Some(&parsed)).await;
-    shared.results.lock().await.push(parsed);
     drop(permit);
 
     // Kernel errors raise after results are collected, mirroring upstream.
@@ -571,6 +600,7 @@ async fn exec_test<S, F>(
     test_timeout: f64,
     test: &Test,
     capture: &StdoutBuffer,
+    check_taint: bool,
 ) -> ExecOutcome
 where
     S: Sut,
@@ -578,17 +608,21 @@ where
 {
     let start = Instant::now();
 
-    let tainted_before = match shared.sut.get_tainted_info().await {
-        Ok((code, _)) => code,
-        Err(KirkError::KernelPanic(partial)) => {
-            return ExecOutcome {
-                row: None,
-                status: TestStatus::KernelPanic,
-                detail: partial,
-                fatal: None,
-            };
+    let tainted_before = if check_taint {
+        match shared.sut.get_tainted_info().await {
+            Ok((code, _)) => code,
+            Err(KirkError::KernelPanic(partial)) => {
+                return ExecOutcome {
+                    row: None,
+                    status: TestStatus::KernelPanic,
+                    detail: partial,
+                    fatal: None,
+                };
+            }
+            Err(error) => return fatal_outcome(error),
         }
-        Err(error) => return fatal_outcome(error),
+    } else {
+        0
     };
 
     let command = test.full_command();
@@ -634,7 +668,7 @@ where
         return fatal_outcome(KirkError::Scheduler("Test command return None".to_owned()));
     }
 
-    if status == TestStatus::Ok {
+    if check_taint && status == TestStatus::Ok {
         match shared.sut.get_tainted_info().await {
             Ok((code, messages)) => {
                 if code != tainted_before {

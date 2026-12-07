@@ -588,12 +588,17 @@ impl VerboseUi {
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent one-shot flags mirroring the upstream UI state"
+)]
 #[derive(Default)]
 struct ParallelState {
     sut_not_responding: bool,
     kernel_panic: bool,
     kernel_tainted: Option<String>,
     timed_out: bool,
+    serial_running: bool,
     total: usize,
     done: usize,
 }
@@ -625,9 +630,30 @@ impl ParallelUi {
         self.state.lock().await.kernel_panic = true;
     }
 
-    /// Handle `kernel_tainted`.
+    /// Handle `test_started`, noting when a serial test is running.
+    pub async fn test_started(&self, test: &Test) {
+        if !test.parallelizable() {
+            self.state.lock().await.serial_running = true;
+        }
+    }
+
+    /// Handle `kernel_tainted`. A serial test owns the taint and marks its
+    /// own result line; otherwise it was found at batch level and is printed
+    /// right away.
     pub async fn kernel_tainted(&self, message: &str) {
-        self.state.lock().await.kernel_tainted = Some(message.to_owned());
+        let mut state = self.state.lock().await;
+        if state.serial_running {
+            state.kernel_tainted = Some(message.to_owned());
+            return;
+        }
+        drop(state);
+        self.console
+            .styled(
+                &format!("Tainted kernel: {message}"),
+                Some(ConsoleUi::YELLOW),
+                "\n",
+            )
+            .await;
     }
 
     /// Handle `test_timed_out`.
@@ -680,6 +706,7 @@ impl ParallelUi {
         state.sut_not_responding = false;
         state.kernel_panic = false;
         state.timed_out = false;
+        state.serial_running = false;
         drop(state);
 
         self.console.styled(&prefix, None, "").await;
@@ -923,6 +950,17 @@ pub async fn attach_parallel(
             parallel_handler(ui, |ui, payload| async move {
                 if let EventPayload::Text(message) = payload {
                     ui.kernel_tainted(&message).await;
+                }
+            }),
+            false,
+        )
+        .await?;
+    registry
+        .register(
+            "test_started",
+            parallel_handler(ui, |ui, payload| async move {
+                if let EventPayload::Test(test) = payload {
+                    ui.test_started(&test).await;
                 }
             }),
             false,
@@ -1380,6 +1418,38 @@ mod tests {
             .expect("result line");
         assert_eq!(line.matches("p1 (1/2): ").count(), 1);
         assert!(line.contains("pass"));
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_taint_prints_immediately() {
+        let printer = Arc::new(VecPrinter::new());
+        let ui = ParallelUi::new(true, printer.clone());
+        let test = Test::new("p1", "echo").unwrap().with_parallelizable(true);
+        ui.test_started(&test).await;
+        ui.kernel_tainted("proprietary module").await;
+        assert!(
+            printer
+                .contents()
+                .contains("Tainted kernel: proprietary module")
+        );
+
+        ui.test_completed(&TestResults::new(test)).await;
+        tokio::task::yield_now().await;
+        assert!(!printer.contents().contains("| tainted"));
+    }
+
+    #[tokio::test]
+    async fn parallel_serial_taint_marks_result_line() {
+        let printer = Arc::new(VecPrinter::new());
+        let ui = ParallelUi::new(true, printer.clone());
+        let test = Test::new("s1", "echo").unwrap();
+        ui.test_started(&test).await;
+        ui.kernel_tainted("proprietary module").await;
+        assert!(!printer.contents().contains("Tainted kernel"));
+
+        ui.test_completed(&TestResults::new(test)).await;
+        tokio::task::yield_now().await;
+        assert!(printer.contents().contains("| tainted"));
     }
 
     #[tokio::test]

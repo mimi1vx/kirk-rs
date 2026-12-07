@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kirk_core::KirkError;
 use kirk_core::data::Test;
@@ -211,28 +211,53 @@ async fn schedule_raises_on_kernel_panic() {
 }
 
 #[tokio::test]
-async fn schedule_drains_parallel_tasks_on_kernel_panic() {
+async fn kernel_error_cancels_batch_siblings() {
     let mut panic = Test::new("test0", "echo")
         .expect("valid test")
         .with_args(vec![String::from("Kernel"), String::from("panic")]);
     panic.force_parallel();
-    let mut tests = vec![panic];
-    tests.extend((1..10).map(|index| sleep_test(index, "0.2")));
+    let mut tests = vec![panic, sleep_test(1, "5")];
+    tests.extend((2..4).map(|index| sleep_test(index, "0.5")));
 
-    let sched = scheduler(FakeSut::new(), 3600.0, 10);
+    let sut = FakeSut::new();
+    let sched = scheduler(sut.clone(), 3600.0, 2);
+    let begin = Instant::now();
     let error = sched.schedule(&tests).await.unwrap_err();
-    assert!(matches!(error, KirkError::KernelPanic(_)));
 
-    // Unlike `asyncio.gather`, the JoinSet drain is deterministic: every
-    // task completes and records its result before the error is raised.
+    assert!(matches!(error, KirkError::KernelPanic(_)));
+    assert!(begin.elapsed() < Duration::from_secs(2));
     let results = sched.results().await;
-    assert_eq!(results.len(), 10);
-    let panicked = results
-        .iter()
-        .find(|result| result.test().name() == "test0")
-        .expect("panic row is recorded");
-    assert_eq!(panicked.broken(), 1);
-    assert_eq!(panicked.return_code(), -1);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].test().name(), "test0");
+    assert_eq!(results[0].broken(), 1);
+    assert_eq!(results[0].return_code(), -1);
+    assert!(!sut.started().iter().any(|command| command == "sleep 0.5"));
+}
+
+#[tokio::test]
+async fn parallel_taint_checked_per_batch() {
+    let tests: Vec<Test> = (0..4).map(echo_test).collect();
+    let sched = scheduler(FakeSut::tainting(), 3600.0, 2);
+
+    let error = sched.schedule(&tests).await.unwrap_err();
+
+    assert!(matches!(error, KirkError::KernelTainted(_)));
+    let results = sched.results().await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| result.passed() == 1));
+}
+
+#[tokio::test]
+async fn non_parallel_tests_check_taint_per_test_with_workers() {
+    let tests: Vec<Test> = (0..4)
+        .map(|index| echo_test(index).with_parallelizable(false))
+        .collect();
+    let sched = scheduler(FakeSut::tainting(), 3600.0, 4);
+
+    let error = sched.schedule(&tests).await.unwrap_err();
+
+    assert!(matches!(error, KirkError::KernelTainted(_)));
+    assert_eq!(sched.results().await.len(), 1);
 }
 
 #[tokio::test]

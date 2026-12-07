@@ -31,6 +31,7 @@ struct FakeState {
     restarts: AtomicUsize,
     stops: AtomicUsize,
     taint_calls: AtomicUsize,
+    started: std::sync::Mutex<Vec<String>>,
 }
 
 /// Fake SUT handle with shared observable state.
@@ -95,6 +96,20 @@ impl FakeSut {
         self.state.stops.load(Ordering::SeqCst)
     }
 
+    /// Commands whose execution began, in start order (`id -u` excluded).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the recorder lock is poisoned.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "test helpers compile as a standalone integration-test target"
+    )]
+    pub fn started(&self) -> Vec<String> {
+        self.state.started.lock().expect("started lock").clone()
+    }
+
     /// Peak concurrent `run_command` executions observed.
     #[must_use]
     pub fn max_concurrent(&self) -> usize {
@@ -132,6 +147,11 @@ impl Sut for FakeSut {
                 exec_time: 0.0,
             }));
         }
+        self.state
+            .started
+            .lock()
+            .expect("started lock")
+            .push(command.to_owned());
         if self.hang.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(HANG_SECS)).await;
             return Ok(Some(CmdResult {
