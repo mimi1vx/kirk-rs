@@ -37,6 +37,8 @@ const EXPECT_TIMEOUT: Duration = Duration::from_secs(300);
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// Serial drain quantum while waiting for `poweroff`.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for resynchronizing the console after a cancelled command.
+const RESYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Random `echo` marker, drawn from OS-seeded randomness
 /// (`rand::rng`, seeded by the OS entropy source) so concurrent sessions
@@ -102,6 +104,21 @@ impl expect::SerialIo for ProcSerial<'_> {
     }
 }
 
+/// Flags the console as out of sync when dropped while still armed, i.e. when
+/// the command future was cancelled between writing and reading its reply.
+struct ResyncGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for ResyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// `QEMU` communication channel.
 pub struct QemuChannel {
     name: String,
@@ -116,6 +133,7 @@ pub struct QemuChannel {
     stopping: Arc<AtomicBool>,
     panicked: Arc<AtomicBool>,
     logged_in: Arc<AtomicBool>,
+    needs_resync: Arc<AtomicBool>,
     last_read: Arc<tokio::sync::Mutex<String>>,
     last_pos: Arc<AtomicU64>,
 }
@@ -137,6 +155,7 @@ impl QemuChannel {
             stopping: Arc::new(AtomicBool::new(false)),
             panicked: Arc::new(AtomicBool::new(false)),
             logged_in: Arc::new(AtomicBool::new(false)),
+            needs_resync: Arc::new(AtomicBool::new(false)),
             last_read: Arc::new(tokio::sync::Mutex::new(String::new())),
             last_pos: Arc::new(AtomicU64::new(0)),
         }
@@ -256,6 +275,10 @@ impl QemuChannel {
         command: &str,
         iobuffer: Option<Arc<dyn IOBuffer>>,
     ) -> Result<(String, i32, f64), KirkError> {
+        if self.needs_resync.load(Ordering::SeqCst) && !self.stopping.load(Ordering::SeqCst) {
+            self.resync().await;
+            self.needs_resync.store(false, Ordering::SeqCst);
+        }
         let code = generate_code();
         let msg = if command.trim_end().is_empty() {
             format!("echo $?-{code}\n")
@@ -263,14 +286,39 @@ impl QemuChannel {
             format!("{command};echo $?-{code}\n")
         };
         let start = tokio::time::Instant::now();
-        self.write_stdin(&msg).await?;
-        let stdout = self.wait_for(&code, iobuffer).await?;
+        let mut guard = ResyncGuard {
+            flag: &self.needs_resync,
+            armed: true,
+        };
+        let sent = self.write_stdin(&msg).await;
+        let waited = match sent {
+            Ok(()) => self.wait_for(&code, iobuffer).await,
+            Err(err) => Err(err),
+        };
+        guard.armed = false;
+        let stdout = waited?;
         let exec_time = start.elapsed().as_secs_f64();
         if self.stopping.load(Ordering::SeqCst) {
             return Ok((stdout, -1, exec_time));
         }
         let (out, retcode) = expect::parse_reply(&stdout, &code)?;
         Ok((out, retcode, exec_time))
+    }
+
+    /// Interrupt whatever a cancelled command left running in the guest and
+    /// discard its output, so the next reply is not mistaken for an old one.
+    /// Bounded and best effort: a guest that stays silent is caught by the
+    /// next command's own timeout.
+    async fn resync(&self) {
+        let marker = format!("sync-{}", generate_code());
+        if self.write_stdin("\x03").await.is_err() {
+            return;
+        }
+        self.last_read.lock().await.clear();
+        if self.write_stdin(&format!("echo {marker}\n")).await.is_err() {
+            return;
+        }
+        drop(tokio::time::timeout(RESYNC_TIMEOUT, self.wait_for(&marker, None)).await);
     }
 
     /// Block until no communicate/run/fetch operation is in flight.
@@ -464,6 +512,7 @@ impl ComChannel for QemuChannel {
         self.logged_in.store(false, Ordering::SeqCst);
         self.panicked.store(false, Ordering::SeqCst);
         self.stopping.store(false, Ordering::SeqCst);
+        self.needs_resync.store(false, Ordering::SeqCst);
         *self.last_read.lock().await = String::new();
         self.last_pos.store(0, Ordering::SeqCst);
 
@@ -641,6 +690,46 @@ impl ComChannel for QemuChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Channel wired to a local shell acting as the guest; control byte
+    /// `\003` is stripped (a pipe cannot deliver it as a signal).
+    async fn fake_guest() -> QemuChannel {
+        let script = r#"while IFS= read -r l; do eval "$(printf %s "$l" | tr -d "\003")"; done"#;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fake guest");
+        let channel = QemuChannel::new();
+        *channel.writer.lock().await = child.stdin.take();
+        *channel.reader.lock().await = child.stdout.take();
+        *channel.child.lock().await = Some(child);
+        channel.logged_in.store(true, Ordering::SeqCst);
+        channel
+    }
+
+    #[tokio::test]
+    async fn cancelled_command_resyncs_console() {
+        let mut channel = fake_guest().await;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            channel.run_command("sleep 1", None, None, None),
+        )
+        .await;
+        assert!(cancelled.is_err());
+
+        let result = channel
+            .run_command("echo hello", None, None, None)
+            .await
+            .expect("command after cancellation")
+            .expect("result");
+        assert_eq!(result.returncode, 0);
+        assert_eq!(result.stdout.trim(), "hello");
+    }
 
     #[test]
     fn transport_read_caps_size() {
