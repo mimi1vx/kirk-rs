@@ -79,7 +79,7 @@ pub const FAULT_INJECTION_FILES: [&str; 4] = [
 /// Probe commands for [`Sut::get_info`], in upstream gather order.
 const PROBE_COMMANDS: [&str; 7] = [
     ". /etc/os-release && echo \"$ID\"",
-    ". /etc/os-release && echo \"$VERSION_ID\"",
+    ". /etc/os-release && echo \"${VERSION_ID:-$BUILD_ID}\"",
     "uname -s -r -v",
     "cat /proc/cmdline",
     "uname -m",
@@ -272,6 +272,11 @@ pub trait Sut: Plugin + Send + Sync {
             run_probes_sequential(self).await?
         };
         let (ram, swap) = parse_meminfo(&meminfo)?;
+        let distro_ver = if distro_ver.is_empty() {
+            UNKNOWN.to_owned()
+        } else {
+            distro_ver
+        };
         Ok(SutInfo {
             distro,
             distro_ver,

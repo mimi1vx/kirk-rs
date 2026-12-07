@@ -231,7 +231,11 @@ fn sut_with_shell(parallel: bool) -> (GenericSut, FakeState) {
 /// Script the seven `get_info` probes with openSUSE-flavored output.
 fn script_info(state: &FakeState, distro: &str, ram_kb: u32, swap_kb: u32) {
     state.set_response("os-release && echo \"$ID\"", 0, &format!("{distro}\n"));
-    state.set_response("os-release && echo \"$VERSION_ID\"", 0, "15.5\n");
+    state.set_response(
+        "os-release && echo \"${VERSION_ID:-$BUILD_ID}\"",
+        0,
+        "15.5\n",
+    );
     state.set_response("uname -s -r -v", 0, "Linux 6.1.0\n");
     state.set_response("cat /proc/cmdline", 0, "root=/dev/sda\n");
     state.set_response("uname -m", 0, "x86_64\n");
@@ -374,7 +378,7 @@ async fn get_info_reports_probes() {
         state.recorded(),
         vec![
             ". /etc/os-release && echo \"$ID\"",
-            ". /etc/os-release && echo \"$VERSION_ID\"",
+            ". /etc/os-release && echo \"${VERSION_ID:-$BUILD_ID}\"",
             "uname -s -r -v",
             "cat /proc/cmdline",
             "uname -m",
@@ -382,6 +386,34 @@ async fn get_info_reports_probes() {
             "cat /proc/meminfo",
         ]
     );
+}
+
+#[tokio::test]
+async fn distro_ver_falls_back_to_unknown() {
+    let (mut sut, state) = sut_with_shell(false);
+    script_info(&state, "arch", 1024, 0);
+    state.set_response("os-release && echo \"${VERSION_ID:-$BUILD_ID}\"", 0, "\n");
+
+    sut.start(None).await.expect("start");
+    let info = sut.get_info().await.expect("info");
+
+    assert_eq!(info.distro_ver, "unknown");
+}
+
+#[tokio::test]
+async fn distro_ver_uses_build_id() {
+    let (mut sut, state) = sut_with_shell(false);
+    script_info(&state, "arch", 1024, 0);
+    state.set_response(
+        "os-release && echo \"${VERSION_ID:-$BUILD_ID}\"",
+        0,
+        "20261201\n",
+    );
+
+    sut.start(None).await.expect("start");
+    let info = sut.get_info().await.expect("info");
+
+    assert_eq!(info.distro_ver, "20261201");
 }
 
 #[tokio::test]
@@ -403,7 +435,7 @@ async fn get_info_optimized_gathers_same_values() {
     recorded.sort_unstable();
     let mut expected = vec![
         ". /etc/os-release && echo \"$ID\"",
-        ". /etc/os-release && echo \"$VERSION_ID\"",
+        ". /etc/os-release && echo \"${VERSION_ID:-$BUILD_ID}\"",
         "uname -s -r -v",
         "cat /proc/cmdline",
         "uname -m",
