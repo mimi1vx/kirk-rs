@@ -258,6 +258,18 @@ async fn fire(events: &EventRegistry, name: &str, payload: EventPayload) {
     drop(events.fire(name, payload).await);
 }
 
+/// Fire `kernel_tainted` once per non-empty taint message.
+async fn fire_tainted(events: &EventRegistry, messages: &[String]) {
+    for message in messages.iter().filter(|message| !message.is_empty()) {
+        fire(
+            events,
+            "kernel_tainted",
+            EventPayload::Text(message.clone()),
+        )
+        .await;
+    }
+}
+
 impl<S, F> TestScheduler<S, F>
 where
     S: Sut + 'static,
@@ -539,15 +551,7 @@ where
 
     // Kernel errors raise after results are collected, mirroring upstream.
     match outcome.status {
-        TestStatus::KernelTainted => {
-            fire(
-                events,
-                "kernel_tainted",
-                EventPayload::Text(outcome.detail.clone()),
-            )
-            .await;
-            Some(KirkError::KernelTainted(outcome.detail))
-        }
+        TestStatus::KernelTainted => Some(KirkError::KernelTainted(outcome.detail)),
         TestStatus::KernelPanic => {
             fire(events, "kernel_panic", EventPayload::None).await;
             Some(KirkError::KernelPanic(outcome.detail))
@@ -636,7 +640,7 @@ where
                 if code != tainted_before {
                     status = TestStatus::KernelTainted;
                     detail = messages.join(", ");
-                    fire(events, "kernel_tainted", EventPayload::Text(detail.clone())).await;
+                    fire_tainted(events, &messages).await;
                 }
             }
             Err(KirkError::KernelPanic(partial)) => {

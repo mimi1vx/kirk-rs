@@ -2,11 +2,12 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kirk_core::KirkError;
 use kirk_core::data::Test;
-use kirk_events::EventRegistry;
+use kirk_events::{EventArgs, EventPayload, EventRegistry};
 use kirk_scheduler::TestScheduler;
 use support::{FakeFramework, FakeSut, echo_test, sleep_test};
 
@@ -129,6 +130,53 @@ async fn schedule_raises_on_kernel_tainted() {
             [] as [kirk_core::results::TestResults; 0]
         );
     }
+}
+
+#[tokio::test]
+async fn kernel_tainted_fires_once_per_message() {
+    let events = EventRegistry::new();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::clone(&seen);
+    events
+        .register(
+            "kernel_tainted",
+            Arc::new(move |args: EventArgs| {
+                let store = Arc::clone(&store);
+                Box::pin(async move {
+                    if let EventPayload::Text(message) = args.payload {
+                        store
+                            .lock()
+                            .map_err(|_| String::from("poisoned"))?
+                            .push(message);
+                    }
+                    Ok(())
+                })
+            }),
+            false,
+        )
+        .await
+        .expect("register handler");
+    let pump = {
+        let events = events.clone();
+        tokio::spawn(async move { events.start().await })
+    };
+
+    let sched = TestScheduler::new(
+        FakeSut::tainting(),
+        FakeFramework::new(),
+        events.clone(),
+        3600.0,
+        1,
+    );
+    let error = sched.schedule(&[echo_test(0)]).await.unwrap_err();
+    assert!(matches!(error, KirkError::KernelTainted(_)));
+
+    events.stop();
+    pump.await.expect("event pump");
+    assert_eq!(
+        *seen.lock().expect("event store"),
+        [String::from("proprietary module was loaded")]
+    );
 }
 
 #[tokio::test]
