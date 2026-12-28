@@ -12,7 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 thiserror = { version = "2" }
 async-trait = { version = "0.1" }
-russh = { version = "0.66" }
+russh = { version = "0.67" }
 rmp-serde = { version = "1" }
 regex = { version = "1" }
 rand = { version = "0.10" }
