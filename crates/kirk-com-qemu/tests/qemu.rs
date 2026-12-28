@@ -116,8 +116,8 @@ fn command_shape_isa_vs_virtio() {
     assert_eq!(program, "qemu-system-x86_64");
     // Spawned binary is `QEMU` itself: never `sh`.
     assert!(program.starts_with("qemu-system-"));
-    assert!(argv.contains(&"-serial".to_string()));
-    assert!(argv.contains(&"chardev:tty".to_string()));
+    assert!(argv.iter().any(|arg| arg == "-serial"));
+    assert!(argv.iter().any(|arg| arg == "chardev:tty"));
     assert!(!argv.iter().any(|arg| arg.contains("virtio-serial")));
     assert!(argv.iter().any(|arg| arg.contains("console=ttyS0")));
     assert!(argv.iter().any(|arg| arg.ends_with("ttyS0-42.log")));
@@ -128,9 +128,12 @@ fn command_shape_isa_vs_virtio() {
     virtio_map.insert("kernel".to_string(), kernel.clone());
     let virtio = QemuConfig::from_map(&virtio_map).expect("virtio config");
     let (_, argv) = virtio.build_argv(43).expect("virtio argv");
-    assert!(argv.contains(&"virtio-serial".to_string()));
-    assert!(argv.contains(&"virtconsole,chardev=tty".to_string()));
-    assert!(argv.contains(&"virtserialport,chardev=transport".to_string()));
+    assert!(argv.iter().any(|arg| arg == "virtio-serial"));
+    assert!(argv.iter().any(|arg| arg == "virtconsole,chardev=tty"));
+    assert!(
+        argv.iter()
+            .any(|arg| arg == "virtserialport,chardev=transport")
+    );
     assert!(!argv.iter().any(|arg| arg == "chardev:tty"));
     assert!(argv.iter().any(|arg| arg.contains("console=hvc0")));
 
@@ -139,8 +142,8 @@ fn command_shape_isa_vs_virtio() {
     opts_map.insert("options".to_string(), "-cpu host -smp 4".to_string());
     let opts = QemuConfig::from_map(&opts_map).expect("options config");
     let (_, argv) = opts.build_argv(1).expect("options argv");
-    assert!(argv.contains(&"-cpu".to_string()));
-    assert!(argv.contains(&"host".to_string()));
+    assert!(argv.iter().any(|arg| arg == "-cpu"));
+    assert!(argv.iter().any(|arg| arg == "host"));
 
     std::fs::remove_dir_all(&tmpdir).ok();
 }
